@@ -19,7 +19,7 @@ public record ModMetadata : IModMetadata
     public string Name { get; init; } = "itemsEditor";
     public string Author { get; init; } = "AlexEQ";
     public List<string>? Contributors { get; init; }
-    public SemanticVersioning.Version Version { get; init; } = new("1.1.0");
+    public SemanticVersioning.Version Version { get; init; } = new("1.2.0");
     public SemanticVersioning.Range SptVersion { get; init; } = new("~4.1.0");
     public List<string>? Incompatibilities { get; init; }
     public Dictionary<string, SemanticVersioning.Range>? ModDependencies { get; init; }
@@ -43,11 +43,20 @@ public record SlotRule
     [JsonPropertyName("note")]
     public string Note { get; set; } = "";
 
+    // один предмет
     [JsonPropertyName("item")]
     public string Item { get; set; } = "";
 
+    // или несколько предметов сразу (можно вместе с "item")
+    [JsonPropertyName("items")]
+    public List<string> Items { get; set; } = new();
+
     [JsonPropertyName("slot")]
     public string Slot { get; set; } = "";
+
+    // "replace" (по умолчанию) - заменить весь список; "add" - добавить к существующему
+    [JsonPropertyName("mode")]
+    public string Mode { get; set; } = "replace";
 
     [JsonPropertyName("ids")]
     public List<string> Ids { get; set; } = new();
@@ -98,7 +107,7 @@ public class ItemsEditorMod(
         return Task.CompletedTask;
     }
 
-    // ---------- Замена фильтров слотов ----------
+    // ---------- Замена / добавление фильтров слотов ----------
     private void ApplySlotRules(ModConfig config)
     {
         var items = templateTable.Items;
@@ -106,24 +115,8 @@ public class ItemsEditorMod(
 
         foreach (var rule in config.SlotRules)
         {
-            if (!IsValidId(rule.Item))
-            {
-                logger.Warning($"[itemsEditor] Неверный id предмета: '{rule.Item}'");
-                continue;
-            }
-
-            if (!items.TryGetValue(new MongoId(rule.Item), out var item))
-            {
-                logger.Warning($"[itemsEditor] Предмет не найден: {rule.Item}");
-                continue;
-            }
-
-            var slot = item.Properties?.Slots?.FirstOrDefault(s => s.Name == rule.Slot);
-            if (slot == null)
-            {
-                logger.Warning($"[itemsEditor] У предмета {rule.Item} нет слота '{rule.Slot}'");
-                continue;
-            }
+            var targets = new List<string>(rule.Items);
+            if (!string.IsNullOrWhiteSpace(rule.Item)) targets.Add(rule.Item);
 
             var newIds = new HashSet<MongoId>();
             foreach (var id in rule.Ids)
@@ -134,21 +127,54 @@ public class ItemsEditorMod(
                 }
                 else
                 {
-                    logger.Warning($"[itemsEditor] Неверный id в списке ({rule.Item}/{rule.Slot}): '{id}'");
+                    logger.Warning($"[itemsEditor] Неверный id в списке ({rule.Slot}): '{id}'");
                 }
             }
 
-            slot.Properties ??= new SlotProperties();
+            var add = string.Equals(rule.Mode, "add", StringComparison.OrdinalIgnoreCase);
 
-            var first = slot.Properties.Filters?.FirstOrDefault() ?? new SlotFilter { Shift = 0 };
-            first.Filter = newIds;
-            slot.Properties.Filters = new List<SlotFilter> { first };
+            foreach (var target in targets)
+            {
+                if (!IsValidId(target))
+                {
+                    logger.Warning($"[itemsEditor] Неверный id предмета: '{target}'");
+                    continue;
+                }
 
-            applied++;
-            logger.Success($"[itemsEditor] {rule.Item} / {rule.Slot}: заменено на {newIds.Count} id");
+                if (!items.TryGetValue(new MongoId(target), out var item))
+                {
+                    logger.Warning($"[itemsEditor] Предмет не найден: {target}");
+                    continue;
+                }
+
+                var slot = item.Properties?.Slots?.FirstOrDefault(s => s.Name == rule.Slot);
+                if (slot == null)
+                {
+                    logger.Warning($"[itemsEditor] У предмета {target} нет слота '{rule.Slot}'");
+                    continue;
+                }
+
+                slot.Properties ??= new SlotProperties();
+
+                var first = slot.Properties.Filters?.FirstOrDefault() ?? new SlotFilter { Shift = 0 };
+                if (add)
+                {
+                    var merged = new HashSet<MongoId>(first.Filter ?? new HashSet<MongoId>());
+                    merged.UnionWith(newIds);
+                    first.Filter = merged;
+                }
+                else
+                {
+                    first.Filter = new HashSet<MongoId>(newIds);
+                }
+                slot.Properties.Filters = new List<SlotFilter> { first };
+
+                applied++;
+                logger.Success($"[itemsEditor] {target} / {rule.Slot}: {(add ? "добавлено" : "заменено на")} {newIds.Count} id");
+            }
         }
 
-        logger.Info($"[itemsEditor] Правил слотов применено: {applied} из {config.SlotRules.Count}");
+        logger.Info($"[itemsEditor] Слотов изменено: {applied}");
     }
 
     // ---------- Правки характеристик ----------
@@ -160,7 +186,6 @@ public class ItemsEditorMod(
         {
             var label = string.IsNullOrWhiteSpace(rule.Note) ? "(без note)" : rule.Note;
 
-            // разбираем stats один раз
             var ops = new List<(string Stat, Op Op, double Value)>();
             foreach (var (name, el) in rule.Stats)
             {
@@ -180,7 +205,6 @@ public class ItemsEditorMod(
                 continue;
             }
 
-            // собираем цели
             var targetIds = new HashSet<MongoId>();
             foreach (var id in rule.Ids)
             {
@@ -251,7 +275,7 @@ public class ItemsEditorMod(
                 break;
             case "firerate":
                 p.BFirerate = CalcD(p.BFirerate, op, value) ?? p.BFirerate;
-                break;                
+                break;
             default:
                 logger.Warning($"[itemsEditor] {label}: неизвестный параметр '{stat}'");
                 break;
