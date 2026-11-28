@@ -1,4 +1,6 @@
+using System.Globalization;
 using System.Reflection;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using SPTarkov.Common.Models.Logging;
 using SPTarkov.DI.Annotations;
@@ -9,15 +11,15 @@ using SPTarkov.Server.Core.Models.Eft.Common.Tables;
 using SPTarkov.Server.Core.Models.Spt.Mod;
 using SPTarkov.Server.Core.Models.Spt.Tables;
 
-namespace SlotReplacer;
+namespace ItemsEditor;
 
 public record ModMetadata : IModMetadata
 {
-    public string ModGuid { get; init; } = "com.alex.slotreplacer";
-    public string Name { get; init; } = "SlotReplacer";
-    public string Author { get; init; } = "Alex";
+    public string ModGuid { get; init; } = "com.alexeq.itemseditor";
+    public string Name { get; init; } = "itemsEditor";
+    public string Author { get; init; } = "AlexEQ";
     public List<string>? Contributors { get; init; }
-    public SemanticVersioning.Version Version { get; init; } = new("1.0.0");
+    public SemanticVersioning.Version Version { get; init; } = new("1.1.0");
     public SemanticVersioning.Range SptVersion { get; init; } = new("~4.1.0");
     public List<string>? Incompatibilities { get; init; }
     public Dictionary<string, SemanticVersioning.Range>? ModDependencies { get; init; }
@@ -26,34 +28,57 @@ public record ModMetadata : IModMetadata
     public bool HasPrepatcher { get; init; } = false;
 }
 
-// Конфиг: config.json лежит рядом с SlotReplacer.dll
+// ---------- Конфиг (config.json лежит рядом с ItemsEditor.dll) ----------
 public record ModConfig
 {
     [JsonPropertyName("slotRules")]
     public List<SlotRule> SlotRules { get; set; } = new();
+
+    [JsonPropertyName("itemRules")]
+    public List<ItemRule> ItemRules { get; set; } = new();
 }
 
 public record SlotRule
 {
-    // id предмета (ствола), у которого меняем слот
+    [JsonPropertyName("note")]
+    public string Note { get; set; } = "";
+
     [JsonPropertyName("item")]
     public string Item { get; set; } = "";
 
-    // имя слота, например "mod_muzzle"
     [JsonPropertyName("slot")]
     public string Slot { get; set; } = "";
 
-    // новый полный список разрешённых id (старый заменяется целиком)
     [JsonPropertyName("ids")]
     public List<string> Ids { get; set; } = new();
 }
 
+public record ItemRule
+{
+    [JsonPropertyName("note")]
+    public string Note { get; set; } = "";
+
+    // конкретные предметы
+    [JsonPropertyName("ids")]
+    public List<string> Ids { get; set; } = new();
+
+    // все предметы, лежащие под этими parent id (на любой глубине)
+    [JsonPropertyName("parents")]
+    public List<string> Parents { get; set; } = new();
+
+    // "Ergonomics": "*1.5" (умножить) | 12 (заменить) | "+3" / "-3" (прибавить)
+    [JsonPropertyName("stats")]
+    public Dictionary<string, JsonElement> Stats { get; set; } = new();
+}
+
 [Injectable(TypePriority = OnLoadOrder.PostLoad + 1)]
-public class SlotReplacerMod(
-    ISptLogger<SlotReplacerMod> logger,
+public class ItemsEditorMod(
+    ISptLogger<ItemsEditorMod> logger,
     ModHelper modHelper,
     TemplateTable templateTable) : IOnLoad
 {
+    private enum Op { Set, Mul, Add }
+
     public Task OnLoadAsync(CancellationToken cancellationToken)
     {
         ModConfig config;
@@ -64,10 +89,18 @@ public class SlotReplacerMod(
         }
         catch (Exception ex)
         {
-            logger.Error("[SlotReplacer] Не удалось прочитать config.json", ex);
+            logger.Error("[itemsEditor] Не удалось прочитать config.json", ex);
             return Task.CompletedTask;
         }
 
+        ApplySlotRules(config);
+        ApplyItemRules(config);
+        return Task.CompletedTask;
+    }
+
+    // ---------- Замена фильтров слотов ----------
+    private void ApplySlotRules(ModConfig config)
+    {
         var items = templateTable.Items;
         var applied = 0;
 
@@ -75,20 +108,20 @@ public class SlotReplacerMod(
         {
             if (!IsValidId(rule.Item))
             {
-                logger.Warning($"[SlotReplacer] Неверный id предмета: '{rule.Item}'");
+                logger.Warning($"[itemsEditor] Неверный id предмета: '{rule.Item}'");
                 continue;
             }
 
             if (!items.TryGetValue(new MongoId(rule.Item), out var item))
             {
-                logger.Warning($"[SlotReplacer] Предмет не найден: {rule.Item}");
+                logger.Warning($"[itemsEditor] Предмет не найден: {rule.Item}");
                 continue;
             }
 
             var slot = item.Properties?.Slots?.FirstOrDefault(s => s.Name == rule.Slot);
             if (slot == null)
             {
-                logger.Warning($"[SlotReplacer] У предмета {rule.Item} нет слота '{rule.Slot}'");
+                logger.Warning($"[itemsEditor] У предмета {rule.Item} нет слота '{rule.Slot}'");
                 continue;
             }
 
@@ -101,23 +134,192 @@ public class SlotReplacerMod(
                 }
                 else
                 {
-                    logger.Warning($"[SlotReplacer] Неверный id в списке ({rule.Item}/{rule.Slot}): '{id}'");
+                    logger.Warning($"[itemsEditor] Неверный id в списке ({rule.Item}/{rule.Slot}): '{id}'");
                 }
             }
 
             slot.Properties ??= new SlotProperties();
 
-            // Берём первый существующий блок filters (чтобы сохранить Shift и пр.), заменяем в нём Filter
             var first = slot.Properties.Filters?.FirstOrDefault() ?? new SlotFilter { Shift = 0 };
             first.Filter = newIds;
             slot.Properties.Filters = new List<SlotFilter> { first };
 
             applied++;
-            logger.Success($"[SlotReplacer] {rule.Item} / {rule.Slot}: заменено на {newIds.Count} id");
+            logger.Success($"[itemsEditor] {rule.Item} / {rule.Slot}: заменено на {newIds.Count} id");
         }
 
-        logger.Info($"[SlotReplacer] Применено правил: {applied} из {config.SlotRules.Count}");
-        return Task.CompletedTask;
+        logger.Info($"[itemsEditor] Правил слотов применено: {applied} из {config.SlotRules.Count}");
+    }
+
+    // ---------- Правки характеристик ----------
+    private void ApplyItemRules(ModConfig config)
+    {
+        var items = templateTable.Items;
+
+        foreach (var rule in config.ItemRules)
+        {
+            var label = string.IsNullOrWhiteSpace(rule.Note) ? "(без note)" : rule.Note;
+
+            // разбираем stats один раз
+            var ops = new List<(string Stat, Op Op, double Value)>();
+            foreach (var (name, el) in rule.Stats)
+            {
+                if (TryParseValue(el, out var op, out var val))
+                {
+                    ops.Add((name.Trim().ToLowerInvariant(), op, val));
+                }
+                else
+                {
+                    logger.Warning($"[itemsEditor] {label}: не понял значение для '{name}'");
+                }
+            }
+
+            if (ops.Count == 0)
+            {
+                logger.Warning($"[itemsEditor] {label}: нет рабочих stats, правило пропущено");
+                continue;
+            }
+
+            // собираем цели
+            var targetIds = new HashSet<MongoId>();
+            foreach (var id in rule.Ids)
+            {
+                if (IsValidId(id)) targetIds.Add(new MongoId(id));
+                else logger.Warning($"[itemsEditor] {label}: неверный id '{id}'");
+            }
+
+            var targetParents = new HashSet<MongoId>();
+            foreach (var id in rule.Parents)
+            {
+                if (IsValidId(id)) targetParents.Add(new MongoId(id));
+                else logger.Warning($"[itemsEditor] {label}: неверный parent id '{id}'");
+            }
+
+            var matched = 0;
+            foreach (var item in items.Values)
+            {
+                if (item.Type != "Item" || item.Properties == null) continue;
+
+                var hit = targetIds.Contains(item.Id) || HasAncestor(items, item, targetParents);
+                if (!hit) continue;
+
+                matched++;
+                foreach (var (stat, op, value) in ops)
+                {
+                    ApplyStat(item.Properties, stat, op, value, label);
+                }
+            }
+
+            if (matched == 0)
+            {
+                logger.Warning($"[itemsEditor] {label}: подходящих предметов не найдено");
+            }
+            else
+            {
+                logger.Success($"[itemsEditor] {label}: изменено предметов: {matched}");
+            }
+        }
+    }
+
+    private void ApplyStat(TemplateItemProperties p, string stat, Op op, double value, string label)
+    {
+        switch (stat)
+        {
+            case "ergonomics":
+                p.Ergonomics = CalcD(p.Ergonomics, op, value) ?? p.Ergonomics;
+                break;
+            case "recoil":
+                p.Recoil = CalcD(p.Recoil, op, value) ?? p.Recoil;
+                break;
+            case "recoilforceup":
+                p.RecoilForceUp = CalcD(p.RecoilForceUp, op, value) ?? p.RecoilForceUp;
+                break;
+            case "recoilforceback":
+                p.RecoilForceBack = CalcD(p.RecoilForceBack, op, value) ?? p.RecoilForceBack;
+                break;
+            case "weight":
+                p.Weight = CalcD(p.Weight, op, value) ?? p.Weight;
+                break;
+            case "damage":
+                p.Damage = CalcD(p.Damage, op, value) ?? p.Damage;
+                break;
+            case "stackmaxsize":
+                p.StackMaxSize = CalcI(p.StackMaxSize, op, value) ?? p.StackMaxSize;
+                break;
+            case "penetrationpower":
+                p.PenetrationPower = CalcI(p.PenetrationPower, op, value) ?? p.PenetrationPower;
+                break;
+            default:
+                logger.Warning($"[itemsEditor] {label}: неизвестный параметр '{stat}'");
+                break;
+        }
+    }
+
+    private static double? CalcD(double? cur, Op op, double v) => op switch
+    {
+        Op.Set => v,
+        Op.Mul => cur.HasValue ? cur.Value * v : null,
+        Op.Add => (cur ?? 0) + v,
+        _ => null
+    };
+
+    private static int? CalcI(int? cur, Op op, double v)
+    {
+        var r = CalcD(cur, op, v);
+        return r.HasValue ? (int)Math.Round(r.Value) : null;
+    }
+
+    private static bool TryParseValue(JsonElement el, out Op op, out double value)
+    {
+        op = Op.Set;
+        value = 0;
+
+        if (el.ValueKind == JsonValueKind.Number)
+        {
+            value = el.GetDouble();
+            return true;
+        }
+
+        if (el.ValueKind != JsonValueKind.String) return false;
+
+        var s = (el.GetString() ?? "").Trim().Replace(',', '.');
+        if (s.Length == 0) return false;
+
+        var numberPart = s;
+        if (s[0] == '*')
+        {
+            op = Op.Mul;
+            numberPart = s[1..];
+        }
+        else if (s[0] == '+')
+        {
+            op = Op.Add;
+            numberPart = s[1..];
+        }
+        else if (s[0] == '-')
+        {
+            op = Op.Add; // строка "-3" = вычесть 3 (число -3 без кавычек = заменить на -3)
+        }
+
+        return double.TryParse(numberPart, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+    }
+
+    // идём вверх по Parent и ищем совпадение
+    private static bool HasAncestor(
+        Dictionary<MongoId, TemplateItem> items,
+        TemplateItem item,
+        HashSet<MongoId> parents)
+    {
+        if (parents.Count == 0) return false;
+
+        var cur = item.Parent;
+        for (var depth = 0; depth < 32; depth++)
+        {
+            if (parents.Contains(cur)) return true;
+            if (!items.TryGetValue(cur, out var next) || next.Parent == cur) return false;
+            cur = next.Parent;
+        }
+        return false;
     }
 
     private static bool IsValidId(string? id) =>
