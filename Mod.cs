@@ -249,6 +249,9 @@ public class ItemsEditorMod(
             case "penetrationpower":
                 p.PenetrationPower = CalcI(p.PenetrationPower, op, value) ?? p.PenetrationPower;
                 break;
+            case "firerate":
+                p.BFirerate = CalcD(p.BFirerate, op, value) ?? p.BFirerate;
+                break;                
             default:
                 logger.Warning($"[itemsEditor] {label}: неизвестный параметр '{stat}'");
                 break;
