@@ -7,7 +7,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <OutputType>Library</OutputType>
-    <Version>1.0.0</Version>
+    <Version>1.2.0</Version>
     <OutputPath>bin\$(Configuration)\</OutputPath>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
   </PropertyGroup>
@@ -15,6 +15,7 @@
   <ItemGroup>
     <PackageReference Include="SPTarkov.Common" Version="4.1.*" />
     <PackageReference Include="SPTarkov.DI" Version="4.1.*" />
+    <PackageReference Include="SPTarkov.Reflection" Version="4.1.*" />
     <PackageReference Include="SPTarkov.Server.Core" Version="4.1.*" />
   </ItemGroup>
 
