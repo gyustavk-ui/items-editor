@@ -31,6 +31,10 @@ public record ModMetadata : IModMetadata
 // ---------- Конфиг (config.json лежит рядом с ItemsEditor.dll) ----------
 public record ModConfig
 {
+    // false = мод ничего не меняет (удобно, если конфиг сломан)
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; } = true;
+
     [JsonPropertyName("slotRules")]
     public List<SlotRule> SlotRules { get; set; } = new();
 
@@ -54,7 +58,7 @@ public record SlotRule
     [JsonPropertyName("slot")]
     public string Slot { get; set; } = "";
 
-    // "replace" (по умолчанию) - заменить весь список; "add" - добавить к существующему
+    // "replace" (по умолчанию) - заменить весь список; "add" - добавить; "remove" - убрать указанные id
     [JsonPropertyName("mode")]
     public string Mode { get; set; } = "replace";
 
@@ -102,6 +106,12 @@ public class ItemsEditorMod(
             return Task.CompletedTask;
         }
 
+        if (!config.Enabled)
+        {
+            logger.Info("[itemsEditor] выключен (enabled: false)");
+            return Task.CompletedTask;
+        }
+
         ApplySlotRules(config);
         ApplyItemRules(config);
         return Task.CompletedTask;
@@ -131,7 +141,9 @@ public class ItemsEditorMod(
                 }
             }
 
-            var add = string.Equals(rule.Mode, "add", StringComparison.OrdinalIgnoreCase);
+            var mode = (rule.Mode ?? "replace").Trim().ToLowerInvariant();
+            var add = mode == "add";
+            var remove = mode == "remove";
 
             foreach (var target in targets)
             {
@@ -163,6 +175,12 @@ public class ItemsEditorMod(
                     merged.UnionWith(newIds);
                     first.Filter = merged;
                 }
+                else if (remove)
+                {
+                    var left = new HashSet<MongoId>(first.Filter ?? new HashSet<MongoId>());
+                    left.ExceptWith(newIds);
+                    first.Filter = left;
+                }
                 else
                 {
                     first.Filter = new HashSet<MongoId>(newIds);
@@ -170,7 +188,7 @@ public class ItemsEditorMod(
                 slot.Properties.Filters = new List<SlotFilter> { first };
 
                 applied++;
-                logger.Success($"[itemsEditor] {target} / {rule.Slot}: {(add ? "добавлено" : "заменено на")} {newIds.Count} id");
+                logger.Success($"[itemsEditor] {target} / {rule.Slot}: {(add ? "добавлено" : remove ? "убрано" : "заменено на")} {newIds.Count} id");
             }
         }
 
